@@ -1,22 +1,20 @@
 const std = @import("std");
-const builtin = @import("builtin");
-const build_options = @import("build_options");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
-
-const Tty = @import("Tty.zig");
-const Match = @import("Match.zig");
-const util = @import("util.zig");
-const tracy = @import("tracy.zig");
-const cli = @import("cli.zig");
-const Input = util.Input;
-
-const updateMatches = Match.updateMatches;
-
-const App = @This();
+const builtin = @import("builtin");
+const build_options = @import("build_options");
 const MAX_SEARCH_LEN = build_options.MAX_SEARCH_LEN;
 
+const cli = @import("cli.zig");
+const Match = @import("Match.zig");
+const updateMatches = Match.updateMatches;
+const tracy = @import("tracy.zig");
+const Tty = @import("Tty.zig");
+const util = @import("util.zig");
+const Input = util.Input;
+
+const App = @This();
 tty: *Tty,
 matches: []Match,
 /// window into matches
@@ -61,14 +59,15 @@ pub fn run(app: *App, io: Io, gpa: Allocator, result: *?[]const u8) !void {
         try group.concurrent(io, Match.worker, .{ io, gpa, &work_queue, app.max_input_len });
     }
 
-    var buf: [1]u8 = undefined;
+    var buf: [64]u8 = undefined;
     while (true) {
         tracy.frameMark();
         const n_read = try tty.in.interface.readSliceShort(&buf);
-        const maybe_c = if (n_read == 1) buf[0] else null;
+        var search_changed = false;
+        var search_only_grew = true;
+        var submit = false;
 
-        // TODO: vim mode
-        if (maybe_c) |c| switch (c) {
+        for (buf[0..n_read]) |c| switch (c) {
             util.ctrl('c') => return,
             util.ctrl('p') => {
                 if (app.selected + 1 < app.window.len) {
@@ -88,36 +87,59 @@ pub fn run(app: *App, io: Io, gpa: Allocator, result: *?[]const u8) !void {
                 }
             },
             127 => {
-                // backspace
                 if (app.search_str.len > 0) {
                     app.search_str.len -= 1;
+                    search_changed = true;
+                    search_only_grew = false;
                 }
-
-                app.window = try updateMatches(io, app.search_str, app.matches, &work_queue);
             },
-
             '\r', '\n' => {
-                if (app.selected < app.window.len) {
-                    result.* = app.window[app.selected].original_str;
-                }
-                return;
+                submit = true;
+                break;
             },
             else => {
                 const at = app.search_str.len;
                 if (at < MAX_SEARCH_LEN) {
                     app.search_str.len += 1;
                     app.search_str[at] = c;
-
-                    app.window = try updateMatches(io, app.search_str, app.matches, &work_queue);
+                    search_changed = true;
                 }
             },
         };
+
+        if (search_changed) {
+            try app.drawPrompt();
+
+            const candidates = if (search_only_grew and app.search_str.len > 0)
+                app.matches[0..app.window.len]
+            else
+                app.matches;
+            app.window = try updateMatches(io, app.search_str, candidates, &work_queue);
+            app.selected = 0;
+        }
+
+        if (submit) {
+            if (app.selected < app.window.len) {
+                result.* = app.window[app.selected].original_str;
+            }
+            return;
+        }
 
         try app.draw();
     }
 }
 
 const prompt = "> ";
+fn drawPrompt(app: *App) !void {
+    const tty = app.tty;
+    tty.getWinSize();
+    try tty.moveTo(tty.max_height, 1);
+    try tty.clearLine();
+    try tty.print("{s}{s}", .{ prompt, app.search_str });
+    try tty.moveTo(tty.max_height, prompt.len + app.search_str.len + 1);
+    try tty.flush();
+}
+
 pub fn draw(app: *App) !void {
     const tr = tracy.trace(@src());
     defer tr.end();
