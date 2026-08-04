@@ -65,6 +65,63 @@ pub const Work = struct {
     result_queue: *Io.Queue(usize),
 };
 
+pub const FilterScorer = struct {
+    gpa: Allocator,
+    lower: []u8,
+    bonus: []Score,
+    d: Matrix(Score),
+    m: Matrix(Score),
+
+    pub fn init(gpa: Allocator, needle_len: usize) !FilterScorer {
+        const lower = try gpa.alloc(u8, MAX_SEARCH_LEN);
+        errdefer gpa.free(lower);
+        const bonus = try gpa.alloc(Score, MAX_SEARCH_LEN);
+        errdefer gpa.free(bonus);
+        const d = try Matrix(Score).init(gpa, needle_len, MAX_SEARCH_LEN);
+        errdefer gpa.free(d.data);
+        const m = try Matrix(Score).init(gpa, needle_len, MAX_SEARCH_LEN);
+
+        return .{
+            .gpa = gpa,
+            .lower = lower,
+            .bonus = bonus,
+            .d = d,
+            .m = m,
+        };
+    }
+
+    pub fn deinit(self: *FilterScorer) void {
+        self.gpa.free(self.lower);
+        self.gpa.free(self.bonus);
+        self.gpa.free(self.d.data);
+        self.gpa.free(self.m.data);
+    }
+
+    pub fn score(self: *FilterScorer, needle: []const u8, candidate: []const u8) Score {
+        if (candidate.len > MAX_SEARCH_LEN or !hasMatch(candidate, needle)) return score_min;
+
+        const lower = util.lowerString(self.lower, candidate);
+        if (needle.len == lower.len) return score_max;
+
+        const bonus = self.bonus[0..candidate.len];
+        calculateBonus(bonus, candidate);
+
+        var match: Match = .{
+            .original_str = candidate,
+            .idx = 0,
+            .lower_str = lower,
+            .lower_str_calculated = true,
+            .positions = &.{},
+            .bonus = bonus,
+            .bonus_calculated = true,
+        };
+        self.d.resize(needle.len, candidate.len);
+        self.m.resize(needle.len, candidate.len);
+        match.updateMatrixes(needle, &self.d, &self.m);
+        return self.m.row(needle.len - 1)[candidate.len - 1];
+    }
+};
+
 /// Returns a slice into matches and update each match score
 /// window is not allocated
 pub fn updateMatches(
@@ -326,56 +383,46 @@ fn hasMatch(haystack: []const u8, needle: []const u8) bool {
     const tr = tracy.trace(@src());
     defer tr.end();
 
-    var h = haystack;
+    if (needle.len == 0) return true;
 
-    var search: [2]u8 = undefined;
-    for (needle) |c| {
-        search[0] = c;
-        search[1] = std.ascii.toUpper(c);
-
-        if (findAny(h, search[0..])) |idx| {
-            h = h[idx + 1 ..];
-            continue;
+    if (needle.len <= 4) {
+        var remaining = haystack;
+        for (needle) |needle_char| {
+            const idx = findAsciiCaseInsensitive(remaining, needle_char) orelse return false;
+            remaining = remaining[idx + 1 ..];
         }
-
-        return false;
+        return true;
     }
 
-    return true;
+    var needle_idx: usize = 0;
+    for (haystack) |c| {
+        const needle_char = needle[needle_idx];
+        if (c != needle_char and c != std.ascii.toUpper(needle_char)) continue;
+        needle_idx += 1;
+        if (needle_idx == needle.len) return true;
+    }
+    return false;
 }
 
-fn findAny(slice: []const u8, values: []const u8) ?usize {
-    const tr = tracy.trace(@src());
-    defer tr.end();
-
-    if (slice.len == 0) return null;
-
-    var remaining = slice[0..];
-    var i: usize = 0;
-    if (build_options.use_simd) if (std.simd.suggestVectorLength(u8)) |vec_len| {
+fn findAsciiCaseInsensitive(slice: []const u8, lower: u8) ?usize {
+    var remaining = slice;
+    var offset: usize = 0;
+    if (build_options.use_simd) if (comptime std.simd.suggestVectorLength(u8)) |vec_len| {
         const Chunk = @Vector(vec_len, u8);
+        const lower_vec: Chunk = @splat(lower);
+        const upper_vec: Chunk = @splat(std.ascii.toUpper(lower));
         while (remaining.len >= vec_len) {
-            const chunk_slice: Chunk = remaining[0..vec_len].*;
-            var first_idx: ?usize = null;
-            for (values) |value| {
-                const vector_value: Chunk = @splat(value);
-                const matches = chunk_slice == vector_value;
-                if (std.simd.firstTrue(matches)) |idx| {
-                    first_idx = @min(first_idx orelse idx, idx);
-                }
+            const chunk: Chunk = remaining[0..vec_len].*;
+            if (std.simd.firstTrue((chunk == lower_vec) | (chunk == upper_vec))) |idx| {
+                return offset + idx;
             }
-            if (first_idx) |idx| return i + idx;
-            i += vec_len;
+            offset += vec_len;
             remaining = remaining[vec_len..];
         }
     };
 
-    // std.mem.findAny
-    for (remaining) |c| {
-        for (values) |value| {
-            if (c == value) return i;
-        }
-        i += 1;
+    for (remaining, offset..) |c, i| {
+        if (c == lower or c == std.ascii.toUpper(lower)) return i;
     }
     return null;
 }
@@ -401,7 +448,7 @@ fn Matrix(comptime T: type) type {
         /// Change rows and cols size
         /// doesnt change data buffer
         fn resize(self: *Self, rows: usize, cols: usize) void {
-            assert(rows * cols < self.data.len);
+            assert(rows * cols <= self.data.len);
             self.rows = rows;
             self.cols = cols;
         }
@@ -437,6 +484,15 @@ test hasMatch {
     try std.testing.expect(hasMatch("AxBxC", "abc"));
     try std.testing.expect(hasMatch("Abcdefghabcdefgh", "ab"));
     try std.testing.expect(!hasMatch("xabc", "abcc"));
+}
+
+test FilterScorer {
+    var scorer = try FilterScorer.init(std.testing.allocator, 3);
+    defer scorer.deinit();
+
+    try std.testing.expectEqual(score_max, scorer.score("abc", "ABC"));
+    try std.testing.expectEqual(score_min, scorer.score("abc", "acb"));
+    try std.testing.expect(scorer.score("abc", "a/b/c") > 0);
 }
 
 test "score" {
