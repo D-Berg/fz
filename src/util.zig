@@ -73,7 +73,10 @@ pub fn getInput(gpa: Allocator, in: *Io.Reader) !Input {
     const written = try aw.toOwnedSlice();
     errdefer gpa.free(written);
 
-    const fba_buf = try gpa.alloc(u8, (@sizeOf(u8) + @sizeOf(bool) + @sizeOf(Match.Score)) * byte_count);
+    const fba_buf = try gpa.alloc(
+        u8,
+        (@sizeOf(u8) + @sizeOf(bool) + @sizeOf(Match.Score)) * byte_count + @alignOf(Match.Score) - 1,
+    );
     errdefer gpa.free(fba_buf);
 
     var fba_impl: std.heap.FixedBufferAllocator = .init(fba_buf);
