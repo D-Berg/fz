@@ -12,74 +12,59 @@ const util = @import("util.zig");
 const Input = util.Input;
 const getInput = util.getInput;
 
-var debug_allocator: std.heap.DebugAllocator(.{}) = .init;
-
-const is_debug = switch (builtin.mode) {
-    .Debug, .ReleaseSafe => true,
-    .ReleaseFast, .ReleaseSmall => false,
-};
-
-pub fn main() !void {
+pub fn main(init: std.process.Init) !void {
     const tr = tracy.trace(@src());
     defer tr.end();
 
-    const gpa: std.mem.Allocator = switch (is_debug) {
-        true => debug_allocator.allocator(),
-        false => std.heap.smp_allocator,
-    };
-    defer if (is_debug) {
-        assert(debug_allocator.deinit() == .ok);
-    };
+    const gpa = init.gpa;
+    const arena = init.arena.allocator();
 
-    var arena_impl: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_impl.deinit();
+    const io = init.io;
 
-    const arena = arena_impl.allocator();
-
-    var threaded: std.Io.Threaded = .init(gpa, .{});
-    defer threaded.deinit();
-
-    const io = threaded.io();
-
-    const args = try std.process.argsAlloc(arena);
+    const args = try init.minimal.args.toSlice(arena);
 
     if (tracy.enable_allocation) {
         var gpa_tracy = tracy.tracyAllocator(gpa);
-        return mainArgs(io, gpa_tracy.allocator(), arena, args);
+        return mainArgs(io, gpa_tracy.allocator(), arena, args, init.environ_map);
     }
 
-    try mainArgs(io, gpa, arena, args);
+    try mainArgs(io, gpa, arena, args, init.environ_map);
 }
 
-fn mainArgs(io: Io, gpa: Allocator, arena: Allocator, args: []const []const u8) !void {
+fn mainArgs(
+    io: Io,
+    gpa: Allocator,
+    arena: Allocator,
+    args: []const []const u8,
+    env: *std.process.Environ.Map,
+) !void {
     const tr = tracy.trace(@src());
     defer tr.end();
 
     const commands = try cli.parse(args, null);
 
     var child: ?std.process.Child = null;
-    defer if (child) |*c| {
-        _ = c.kill(io) catch {};
-    };
-
-    var env = try std.process.getEnvMap(arena);
+    defer if (child) |*c| c.kill(io);
 
     var stdin_buf: [4 * 65_536]u8 = undefined;
     var stdin_reader = blk: {
         if (try Io.File.stdin().isTty(io)) {
             var child_argv: std.ArrayList([]const u8) = .empty;
 
+            // TODO: use walkdir?
             const argv_str = env.get("FZF_DEFAULT_COMMAND") orelse "find . -type f";
 
+            const space_count = std.mem.count(u8, argv_str, " ");
+            try child_argv.ensureUnusedCapacity(arena, space_count);
             var it = std.mem.splitScalar(u8, argv_str, ' ');
             while (it.next()) |child_arg| {
-                try child_argv.append(arena, child_arg);
+                child_argv.appendAssumeCapacity(child_arg);
             }
 
-            child = std.process.Child.init(child_argv.items, gpa);
-            child.?.stdout_behavior = .Pipe;
-
-            try child.?.spawn(io);
+            child = try std.process.spawn(io, .{
+                .argv = child_argv.items,
+                .stdout = .pipe,
+            });
 
             break :blk child.?.stdout.?.reader(io, &stdin_buf);
         }
@@ -143,7 +128,7 @@ fn run(
 }
 
 test "all" {
-    std.testing.refAllDeclsRecursive(@This());
+    std.testing.refAllDecls(@This());
 }
 
 fn filter(io: Io, gpa: Allocator, arena: Allocator, input: Input, opts: cli.FilterOptions) !void {
