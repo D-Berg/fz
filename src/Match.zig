@@ -133,6 +133,8 @@ pub fn updateMatches(
     const tr = tracy.trace(@src());
     defer tr.end();
 
+    if (matches.len == 0) return matches;
+
     if (search_str.len == 0) {
         // restore to original
         Match.sortMatches(matches, Match.orderByIdx);
@@ -550,4 +552,13 @@ test "exact match is included in results" {
 
     try std.testing.expectEqual(@as(usize, 1), results.len);
     try std.testing.expectEqualStrings(candidate, results[0].original_str);
+}
+
+test "empty candidate set returns immediately" {
+    var work_queue_buf: [1]Work = undefined;
+    var work_queue: Io.Queue(Work) = .init(&work_queue_buf);
+
+    const results = try updateMatches(std.testing.io, "query", &.{}, &work_queue);
+
+    try std.testing.expectEqual(@as(usize, 0), results.len);
 }
