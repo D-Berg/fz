@@ -291,13 +291,13 @@ fn updatePositions(match: *Match, needle: []const u8, d: *Matrix(Score), m: *Mat
 
     var match_required: bool = false;
     var i = needle.len;
+    var j = match.lower_str.len;
     while (i > 0) {
         i -= 1;
         const @"d[i]" = d.row(i);
         const @"m[i]" = m.row(i);
         const @"d[i - 1]" = if (i > 0) d.row(i - 1) else &.{};
 
-        var j = match.lower_str.len;
         while (j > 0) {
             j -= 1;
             // There may be multiple paths which result in
@@ -439,4 +439,27 @@ test hasMatch {
 
 test "score" {
     try std.testing.expect(score_min < score_max);
+}
+
+test "partial highlighting" {
+    var lower_str = "baab".*;
+    var positions = [_]bool{false} ** lower_str.len;
+    var match: Match = undefined;
+    match.lower_str = &lower_str;
+    match.positions = &positions;
+
+    var d_data = [_]Score{
+        score_min, 2,         2, score_min,
+        score_min, score_min, 3, score_min,
+    };
+    var m_data = [_]Score{
+        score_min, score_min, score_min, score_min,
+        score_min, score_min, 3,         score_min,
+    };
+    var d: Matrix(Score) = .{ .data = &d_data, .rows = 2, .cols = lower_str.len };
+    var m: Matrix(Score) = .{ .data = &m_data, .rows = 2, .cols = lower_str.len };
+
+    match.updatePositions("aa", &d, &m);
+
+    try std.testing.expectEqualSlices(bool, &.{ false, true, true, false }, match.positions);
 }
