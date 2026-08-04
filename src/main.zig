@@ -76,10 +76,9 @@ fn mainArgs(
 
     // TODO: change to std.Io.File when writing works
 
-    const input = try getInput(arena, stdin);
-
     switch (commands) {
         .run => |opts| {
+            const input = try getInput(arena, stdin);
             var stdout_buf: [8192]u8 = undefined;
             var stdout_writer = Io.File.stdout().writer(io, &stdout_buf);
             const stdout = &stdout_writer.interface;
@@ -89,7 +88,7 @@ fn mainArgs(
             }
         },
         .filter => |opts| {
-            try filter(io, gpa, arena, input, opts);
+            try filter(io, gpa, arena, stdin, opts);
         },
         .version => |version| {
             var stdout_buf: [64]u8 = undefined;
@@ -131,28 +130,141 @@ test "all" {
     std.testing.refAllDecls(@This());
 }
 
-fn filter(io: Io, gpa: Allocator, arena: Allocator, input: Input, opts: cli.FilterOptions) !void {
+const FilterResult = struct {
+    line: []const u8,
+    score: Match.Score,
+
+    fn orderByScore(_: void, a: FilterResult, b: FilterResult) bool {
+        return a.score > b.score;
+    }
+};
+
+const FilterContext = struct {
+    gpa: Allocator,
+    data: []const u8,
+    needle: []const u8,
+    results: std.ArrayList(FilterResult) = .empty,
+    failed: bool = false,
+};
+
+fn filterWorker(context: *FilterContext) void {
+    var scorer = Match.FilterScorer.init(context.gpa, context.needle.len) catch {
+        context.failed = true;
+        return;
+    };
+    defer scorer.deinit();
+
+    var lines = std.mem.splitScalar(u8, context.data, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        const score = scorer.score(context.needle, line);
+        if (score <= 0) continue;
+        context.results.append(context.gpa, .{ .line = line, .score = score }) catch {
+            context.failed = true;
+            return;
+        };
+    }
+}
+
+fn appendFilterResult(
+    arena: Allocator,
+    results: *std.ArrayList(FilterResult),
+    scorer: *Match.FilterScorer,
+    needle: []const u8,
+    line: []const u8,
+) !void {
+    if (line.len == 0) return;
+    const score = scorer.score(needle, line);
+    if (score <= 0) return;
+    try results.append(arena, .{
+        .line = try arena.dupe(u8, line),
+        .score = score,
+    });
+}
+
+fn filter(
+    io: Io,
+    gpa: Allocator,
+    arena: Allocator,
+    input: *Io.Reader,
+    opts: cli.FilterOptions,
+) !void {
     var stdout_buf: [8192]u8 = undefined;
     var stdout_writer = Io.File.stdout().writer(io, &stdout_buf);
     const stdout = &stdout_writer.interface;
 
-    const work_queue_buf = try arena.alloc(Match.Work, input.matches.len);
-    var work_queue: Io.Queue(Match.Work) = .init(work_queue_buf);
+    if (opts.search_str.len == 0) {
+        while (try input.takeDelimiter('\n')) |line| {
+            if (line.len == 0) continue;
+            if (opts.show_scores) try stdout.print("({d:.2}) ", .{Match.score_min});
+            try stdout.print("{s}\n", .{line});
+        }
+        return stdout.flush();
+    }
+    if (opts.search_str.len > 1024) return;
 
-    var group: Io.Group = .init;
-    defer group.cancel(io);
+    var needle_buf: [1024]u8 = undefined;
+    const needle = util.lowerString(&needle_buf, opts.search_str);
 
-    const worker_count = std.Thread.getCpuCount() catch 1;
-    for (0..worker_count) |_| {
-        try group.concurrent(io, Match.worker, .{ io, gpa, &work_queue, input.max_input_len });
+    var results: std.ArrayList(FilterResult) = .empty;
+    if (needle.len > 4) {
+        const data = try input.allocRemaining(arena, .unlimited);
+        const worker_count = @min(std.Thread.getCpuCount() catch 1, @max(data.len, 1));
+        const contexts = try arena.alloc(FilterContext, worker_count);
+
+        var start: usize = 0;
+        for (contexts, 0..) |*context, i| {
+            const end = if (i + 1 == worker_count)
+                data.len
+            else blk: {
+                const approximate_end = data.len / worker_count * (i + 1);
+                const newline = std.mem.indexOfScalar(u8, data[approximate_end..], '\n') orelse
+                    break :blk data.len;
+                break :blk approximate_end + newline + 1;
+            };
+            context.* = .{ .gpa = gpa, .data = data[start..end], .needle = needle };
+            start = end;
+        }
+
+        var group: Io.Group = .init;
+        defer group.cancel(io);
+        for (contexts) |*context| try group.concurrent(io, filterWorker, .{context});
+        try group.await(io);
+
+        for (contexts) |*context| {
+            defer context.results.deinit(gpa);
+            if (context.failed) return error.OutOfMemory;
+            try results.appendSlice(arena, context.results.items);
+        }
+    } else {
+        var scorer = try Match.FilterScorer.init(gpa, needle.len);
+        defer scorer.deinit();
+
+        while (true) {
+            const buffered = input.peekGreedy(1) catch |err| switch (err) {
+                error.EndOfStream => break,
+                error.ReadFailed => return err,
+            };
+            if (std.mem.lastIndexOfScalar(u8, buffered, '\n')) |last_newline| {
+                var lines = std.mem.splitScalar(u8, buffered[0..last_newline], '\n');
+                while (lines.next()) |line| {
+                    try appendFilterResult(arena, &results, &scorer, needle, line);
+                }
+                input.toss(last_newline + 1);
+            } else {
+                const line = (try input.takeDelimiter('\n')) orelse break;
+                try appendFilterResult(arena, &results, &scorer, needle, line);
+            }
+        }
     }
 
-    const window = try Match.updateMatches(io, opts.search_str, input.matches, &work_queue);
-    for (window) |match| {
+    std.mem.sortUnstable(FilterResult, results.items, {}, FilterResult.orderByScore);
+
+    for (results.items) |result| {
         if (opts.show_scores) {
-            try stdout.print("({d:.2}) ", .{match.score});
+            try stdout.print("({d:.2}) ", .{result.score});
         }
-        try stdout.print("{s}\n", .{match.original_str});
+        try stdout.print("{s}\n", .{result.line});
     }
     try stdout.flush();
 }
