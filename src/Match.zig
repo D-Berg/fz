@@ -334,7 +334,7 @@ fn hasMatch(haystack: []const u8, needle: []const u8) bool {
         search[1] = std.ascii.toUpper(c);
 
         if (findAny(h, search[0..])) |idx| {
-            h = haystack[idx + 1 ..];
+            h = h[idx + 1 ..];
             continue;
         }
 
@@ -356,12 +356,15 @@ fn findAny(slice: []const u8, values: []const u8) ?usize {
         const Chunk = @Vector(vec_len, u8);
         while (remaining.len >= vec_len) {
             const chunk_slice: Chunk = remaining[0..vec_len].*;
+            var first_idx: ?usize = null;
             for (values) |value| {
                 const vector_value: Chunk = @splat(value);
                 const matches = chunk_slice == vector_value;
-                const maybe_idx = std.simd.firstTrue(matches);
-                if (maybe_idx) |idx| return i + idx;
+                if (std.simd.firstTrue(matches)) |idx| {
+                    first_idx = @min(first_idx orelse idx, idx);
+                }
             }
+            if (first_idx) |idx| return i + idx;
             i += vec_len;
             remaining = remaining[vec_len..];
         }
@@ -432,6 +435,8 @@ pub fn sortMatches(matches: []Match, orderBy: fn (void, Match, Match) bool) void
 
 test hasMatch {
     try std.testing.expect(hasMatch("AxBxC", "abc"));
+    try std.testing.expect(hasMatch("Abcdefghabcdefgh", "ab"));
+    try std.testing.expect(!hasMatch("xabc", "abcc"));
 }
 
 test "score" {
