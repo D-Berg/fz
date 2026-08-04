@@ -24,6 +24,9 @@ search_str: []u8,
 search_buf: [MAX_SEARCH_LEN]u8,
 opts: cli.RunOptions,
 max_input_len: usize,
+search_duration_ms: ?i64,
+
+const slow_search_threshold_ms = 100;
 
 pub fn init(tty: *Tty, input: Input, opts: cli.RunOptions) App {
     var app: App = undefined;
@@ -34,6 +37,7 @@ pub fn init(tty: *Tty, input: Input, opts: cli.RunOptions) App {
     app.window = input.matches[0..];
     app.opts = opts;
     app.max_input_len = input.max_input_len;
+    app.search_duration_ms = null;
     return app;
 }
 
@@ -111,6 +115,7 @@ pub fn run(app: *App, io: Io, gpa: Allocator, result: *?[]const u8) !void {
 
         if (search_changed) {
             search_dirty = true;
+            app.search_duration_ms = null;
             try app.drawPrompt();
         }
 
@@ -119,7 +124,9 @@ pub fn run(app: *App, io: Io, gpa: Allocator, result: *?[]const u8) !void {
                 app.matches[0..app.window.len]
             else
                 app.matches;
+            const search_started = Io.Clock.awake.now(io);
             app.window = try updateMatches(io, app.search_str, candidates, &work_queue);
+            app.search_duration_ms = search_started.untilNow(io, .awake).toMilliseconds();
             app.selected = 0;
             search_dirty = false;
             search_only_grew = true;
@@ -165,6 +172,18 @@ pub fn draw(app: *App) !void {
 
     // TODO: handle input longer than tty width
     try tty.print("{s}{s}", .{ prompt, app.search_str });
+    if (app.search_duration_ms) |duration_ms| {
+        if (duration_ms >= slow_search_threshold_ms) {
+            var duration_buf: [32]u8 = undefined;
+            const duration = try std.fmt.bufPrint(&duration_buf, "{d}ms", .{duration_ms});
+            if (prompt.len + app.search_str.len + duration.len + 2 <= tty.max_width) {
+                try tty.moveTo(tty.max_height, tty.max_width - duration.len + 1);
+                try tty.setColor(.dim);
+                try tty.print("{s}", .{duration});
+                try tty.setColor(.reset);
+            }
+        }
+    }
 
     const max_window_height = @min(tty.max_height - 1, app.window.len);
 
