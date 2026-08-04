@@ -59,12 +59,14 @@ pub fn run(app: *App, io: Io, gpa: Allocator, result: *?[]const u8) !void {
         try group.concurrent(io, Match.worker, .{ io, gpa, &work_queue, app.max_input_len });
     }
 
-    var buf: [64]u8 = undefined;
+    var buf: [1]u8 = undefined;
+    var search_dirty = false;
+    var search_only_grew = true;
     while (true) {
         tracy.frameMark();
         const n_read = try tty.in.interface.readSliceShort(&buf);
         var search_changed = false;
-        var search_only_grew = true;
+        var search_refreshed = false;
         var submit = false;
 
         for (buf[0..n_read]) |c| switch (c) {
@@ -108,14 +110,20 @@ pub fn run(app: *App, io: Io, gpa: Allocator, result: *?[]const u8) !void {
         };
 
         if (search_changed) {
+            search_dirty = true;
             try app.drawPrompt();
+        }
 
+        if (search_dirty and (n_read == 0 or submit)) {
             const candidates = if (search_only_grew and app.search_str.len > 0)
                 app.matches[0..app.window.len]
             else
                 app.matches;
             app.window = try updateMatches(io, app.search_str, candidates, &work_queue);
             app.selected = 0;
+            search_dirty = false;
+            search_only_grew = true;
+            search_refreshed = true;
         }
 
         if (submit) {
@@ -125,6 +133,7 @@ pub fn run(app: *App, io: Io, gpa: Allocator, result: *?[]const u8) !void {
             return;
         }
 
+        if (search_dirty or (n_read == 0 and !search_refreshed)) continue;
         try app.draw();
     }
 }
