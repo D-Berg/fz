@@ -104,15 +104,12 @@ pub fn updateMatches(
 
     Match.sortMatches(matches, Match.orderByScore);
 
-    var start: usize = 0;
     var len: usize = 0;
     for (matches) |match| {
         if (match.score <= 0) break;
-        if (match.score == score_max) start += 1;
         len += 1;
     }
-    assert(start <= len);
-    return matches[start..len];
+    return matches[0..len];
 }
 
 fn sendWork(
@@ -462,4 +459,34 @@ test "partial highlighting" {
     match.updatePositions("aa", &d, &m);
 
     try std.testing.expectEqualSlices(bool, &.{ false, true, true, false }, match.positions);
+}
+
+test "exact match is included in results" {
+    const candidate = "foo";
+    var lower_str: [candidate.len]u8 = undefined;
+    var positions = [_]bool{false} ** candidate.len;
+    var bonus: [candidate.len]Score = undefined;
+    var matches = [_]Match{.{
+        .original_str = candidate,
+        .idx = 0,
+        .lower_str = &lower_str,
+        .positions = &positions,
+        .bonus = &bonus,
+    }};
+
+    var work_queue_buf: [1]Work = undefined;
+    var work_queue: Io.Queue(Work) = .init(&work_queue_buf);
+    var group: Io.Group = .init;
+    defer group.cancel(std.testing.io);
+    try group.concurrent(std.testing.io, worker, .{
+        std.testing.io,
+        std.testing.allocator,
+        &work_queue,
+        candidate.len,
+    });
+
+    const results = try updateMatches(std.testing.io, candidate, &matches, &work_queue);
+
+    try std.testing.expectEqual(@as(usize, 1), results.len);
+    try std.testing.expectEqualStrings(candidate, results[0].original_str);
 }
