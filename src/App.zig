@@ -26,8 +26,6 @@ opts: cli.RunOptions,
 max_input_len: usize,
 search_duration_ms: ?i64,
 
-const slow_search_threshold_ms = 100;
-
 pub fn init(tty: *Tty, input: Input, opts: cli.RunOptions) App {
     var app: App = undefined;
     app.tty = tty;
@@ -173,15 +171,13 @@ pub fn draw(app: *App) !void {
     // TODO: handle input longer than tty width
     try tty.print("{s}{s}", .{ prompt, app.search_str });
     if (app.search_duration_ms) |duration_ms| {
-        if (duration_ms >= slow_search_threshold_ms) {
-            var duration_buf: [32]u8 = undefined;
-            const duration = try std.fmt.bufPrint(&duration_buf, "{d}ms", .{duration_ms});
-            if (prompt.len + app.search_str.len + duration.len + 2 <= tty.max_width) {
-                try tty.moveTo(tty.max_height, tty.max_width - duration.len + 1);
-                try tty.setColor(.dim);
-                try tty.print("{s}", .{duration});
-                try tty.setColor(.reset);
-            }
+        var duration_buf: [32]u8 = undefined;
+        const duration = try std.fmt.bufPrint(&duration_buf, "{d}ms", .{duration_ms});
+        if (prompt.len + app.search_str.len + duration.len + 2 <= tty.max_width) {
+            try tty.moveTo(tty.max_height, tty.max_width - duration.len + 1);
+            try tty.setColor(.dim);
+            try tty.print("{s}", .{duration});
+            try tty.setColor(.reset);
         }
     }
 
