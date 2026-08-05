@@ -60,65 +60,112 @@ pub fn calculateBonus(bonus: []Score, haystack: []const u8) void {
 }
 
 pub const Work = struct {
-    match: *Match,
+    matches: []*Match,
     needle: []const u8,
     result_queue: *Io.Queue(usize),
+};
+
+const MatrixWorkspace = struct {
+    gpa: Allocator,
+    d: Matrix(Score),
+    m: Matrix(Score),
+
+    fn init(gpa: Allocator, max_needle_len: usize, max_candidate_len: usize) !MatrixWorkspace {
+        const d = try Matrix(Score).init(gpa, max_needle_len, max_candidate_len);
+        errdefer gpa.free(d.data);
+        const m = try Matrix(Score).init(gpa, max_needle_len, max_candidate_len);
+        return .{ .gpa = gpa, .d = d, .m = m };
+    }
+
+    fn deinit(self: *MatrixWorkspace) void {
+        self.gpa.free(self.d.data);
+        self.gpa.free(self.m.data);
+    }
+};
+
+pub const Scorer = struct {
+    workspace: MatrixWorkspace,
+
+    pub fn init(gpa: Allocator, max_needle_len: usize, max_candidate_len: usize) !Scorer {
+        return .{ .workspace = try .init(gpa, max_needle_len, max_candidate_len) };
+    }
+
+    pub fn deinit(self: *Scorer) void {
+        self.workspace.deinit();
+    }
+
+    pub fn score(self: *Scorer, match: *Match, needle: []const u8) Score {
+        match.updateScore(needle, &self.workspace.d, &self.workspace.m);
+        return match.score;
+    }
 };
 
 pub const FilterScorer = struct {
     gpa: Allocator,
     lower: []u8,
     bonus: []Score,
-    d: Matrix(Score),
-    m: Matrix(Score),
+    scorer: Scorer,
 
     pub fn init(gpa: Allocator, needle_len: usize) !FilterScorer {
         const lower = try gpa.alloc(u8, MAX_SEARCH_LEN);
         errdefer gpa.free(lower);
         const bonus = try gpa.alloc(Score, MAX_SEARCH_LEN);
         errdefer gpa.free(bonus);
-        const d = try Matrix(Score).init(gpa, needle_len, MAX_SEARCH_LEN);
-        errdefer gpa.free(d.data);
-        const m = try Matrix(Score).init(gpa, needle_len, MAX_SEARCH_LEN);
+        const scorer = try Scorer.init(gpa, needle_len, MAX_SEARCH_LEN);
 
         return .{
             .gpa = gpa,
             .lower = lower,
             .bonus = bonus,
-            .d = d,
-            .m = m,
+            .scorer = scorer,
         };
     }
 
     pub fn deinit(self: *FilterScorer) void {
         self.gpa.free(self.lower);
         self.gpa.free(self.bonus);
-        self.gpa.free(self.d.data);
-        self.gpa.free(self.m.data);
+        self.scorer.deinit();
     }
 
     pub fn score(self: *FilterScorer, needle: []const u8, candidate: []const u8) Score {
-        if (candidate.len > MAX_SEARCH_LEN or !hasMatch(candidate, needle)) return score_min;
-
-        const lower = util.lowerString(self.lower, candidate);
-        if (needle.len == lower.len) return score_max;
-
-        const bonus = self.bonus[0..candidate.len];
-        calculateBonus(bonus, candidate);
+        if (candidate.len > MAX_SEARCH_LEN) return score_min;
 
         var match: Match = .{
             .original_str = candidate,
             .idx = 0,
-            .lower_str = lower,
-            .lower_str_calculated = true,
+            .lower_str = self.lower[0..candidate.len],
             .positions = &.{},
-            .bonus = bonus,
-            .bonus_calculated = true,
+            .bonus = self.bonus[0..candidate.len],
         };
-        self.d.resize(needle.len, candidate.len);
-        self.m.resize(needle.len, candidate.len);
-        match.updateMatrixes(needle, &self.d, &self.m);
-        return self.m.row(needle.len - 1)[candidate.len - 1];
+        return self.scorer.score(&match, needle);
+    }
+};
+
+pub const Highlighter = struct {
+    workspace: MatrixWorkspace,
+
+    pub fn init(gpa: Allocator, max_input_len: usize) !Highlighter {
+        const cols = @min(max_input_len, MAX_SEARCH_LEN);
+        return .{ .workspace = try .init(gpa, MAX_SEARCH_LEN, cols) };
+    }
+
+    pub fn deinit(self: *Highlighter) void {
+        self.workspace.deinit();
+    }
+
+    pub fn highlight(self: *Highlighter, match: *Match, needle: []const u8) void {
+        @memset(match.positions, false);
+        if (needle.len == 0 or match.score == score_min) return;
+
+        if (needle.len == match.lower_str.len) {
+            @memset(match.positions, true);
+            return;
+        }
+
+        self.workspace.d.resize(needle.len, match.lower_str.len);
+        self.workspace.m.resize(needle.len, match.lower_str.len);
+        match.updateMatrixes(needle, &self.workspace.d, &self.workspace.m);
+        match.updatePositions(needle, &self.workspace.d, &self.workspace.m);
     }
 };
 
@@ -127,9 +174,9 @@ pub const FilterScorer = struct {
 pub fn updateMatches(
     io: Io,
     search_str: []const u8,
-    matches: []Match,
+    matches: []*Match,
     work_queue: *Io.Queue(Work),
-) ![]const Match {
+) ![]*Match {
     const tr = tracy.trace(@src());
     defer tr.end();
 
@@ -138,7 +185,7 @@ pub fn updateMatches(
     if (search_str.len == 0) {
         // restore to original
         Match.sortMatches(matches, Match.orderByIdx);
-        for (matches) |*match| {
+        for (matches) |match| {
             match.score = Match.score_min;
             @memset(match.positions, false);
         }
@@ -161,13 +208,14 @@ pub fn updateMatches(
         if (finnished >= matches.len) break;
     } else |err| return err;
 
-    Match.sortMatches(matches, Match.orderByScore);
-
     var len: usize = 0;
-    for (matches) |match| {
-        if (match.score <= 0) break;
+    for (matches, 0..) |match, i| {
+        if (match.score <= 0) continue;
+        std.mem.swap(*Match, &matches[len], &matches[i]);
         len += 1;
     }
+
+    Match.sortMatches(matches[0..len], Match.orderByScore);
     return matches[0..len];
 }
 
@@ -176,7 +224,7 @@ fn sendWork(
     work_queue: *Io.Queue(Work),
     result_queue: *Io.Queue(usize),
     needle: []const u8,
-    matches: []Match,
+    matches: []*Match,
 ) !void {
     const tr = tracy.trace(@src());
     defer tr.end();
@@ -185,18 +233,11 @@ fn sendWork(
 
     while (i < matches.len) : (i += batch_size) {
         const end = @min(i + batch_size, matches.len);
-        const current_batch = matches[i..end];
-
-        var work_items: [batch_size]Work = undefined;
-        for (current_batch, 0..) |*match, batch_idx| {
-            work_items[batch_idx] = .{
-                .match = match,
-                .needle = needle,
-                .result_queue = result_queue,
-            };
-        }
-
-        assert(try work_queue.put(io, work_items[0..current_batch.len], current_batch.len) == current_batch.len);
+        try work_queue.putOne(io, .{
+            .matches = matches[i..end],
+            .needle = needle,
+            .result_queue = result_queue,
+        });
     }
 }
 
@@ -209,79 +250,50 @@ pub fn worker(io: Io, gpa: Allocator, worker_queue: *Io.Queue(Work), max_input_l
 
     const arena = arena_impl.allocator();
 
-    var d = Matrix(Score).init(arena, MAX_SEARCH_LEN, max_input_len) catch {
-        std.log.err("Failed to allocate matrix", .{});
-        return;
-    };
-    var m = Matrix(Score).init(arena, MAX_SEARCH_LEN, max_input_len) catch {
-        std.log.err("Failed to allocate matrix", .{});
+    const max_cols = @min(max_input_len, MAX_SEARCH_LEN);
+    var scorer = Scorer.init(arena, MAX_SEARCH_LEN, max_cols) catch {
+        std.log.err("Failed to initialize scorer", .{});
         return;
     };
 
     var work_buf: [256]Work = undefined;
     while (worker_queue.get(io, &work_buf, 1)) |n| {
         for (work_buf[0..n]) |work| {
-            work.match.updateScore(work.needle, &d, &m);
+            for (work.matches) |match| _ = scorer.score(match, work.needle);
+            work.result_queue.putOne(io, work.matches.len) catch return;
         }
-        work_buf[0].result_queue.putOne(io, n) catch return;
     } else |_| {
         tracy.message("worker got canceled");
     }
 }
 
-pub fn updateScore(self: *Match, needle: []const u8, d: *Matrix(Score), m: *Matrix(Score)) void {
+fn updateScore(self: *Match, needle: []const u8, d: *Matrix(Score), m: *Matrix(Score)) void {
     const tr = tracy.trace(@src());
     defer tr.end();
 
     // reset score
     self.score = score_min;
-    @memset(self.positions, false);
+    if (self.original_str.len > MAX_SEARCH_LEN or !hasMatch(self.original_str, needle)) return;
 
-    if (hasMatch(self.original_str, needle)) {
-        d.resize(needle.len, self.lower_str.len);
-        m.resize(needle.len, self.lower_str.len);
-        try self.matchPositions(needle, d, m);
-    }
-}
-
-fn matchPositions(
-    match: *Match,
-    needle: []const u8,
-    d: *Matrix(Score),
-    m: *Matrix(Score),
-) !void {
-    const tr = tracy.trace(@src());
-    defer tr.end();
-
-    if (!match.lower_str_calculated) {
-        match.lower_str = util.lowerString(match.lower_str, match.original_str);
-        match.lower_str_calculated = true;
+    if (!self.lower_str_calculated) {
+        self.lower_str = util.lowerString(self.lower_str, self.original_str);
+        self.lower_str_calculated = true;
     }
 
-    if (needle.len > match.lower_str.len or match.lower_str.len > MAX_SEARCH_LEN) {
-        match.score = score_min;
-        return;
-    } else if (needle.len == match.lower_str.len) {
-        //Since this method can only be called with a haystack which
-        //matches needle. If the lengths of the strings are equal the
-        //strings themselves must also be equal (ignoring case).
-        for (0..match.positions.len) |i| {
-            match.positions[i] = true;
-        }
-
-        match.score = score_max;
+    if (needle.len == self.lower_str.len) {
+        self.score = score_max;
         return;
     }
 
-    if (!match.bonus_calculated) {
-        calculateBonus(match.bonus, match.original_str);
-        match.bonus_calculated = true;
+    if (!self.bonus_calculated) {
+        calculateBonus(self.bonus, self.original_str);
+        self.bonus_calculated = true;
     }
 
-    match.updateMatrixes(needle, d, m);
-    match.updatePositions(needle, d, m);
-
-    match.score = m.row(needle.len - 1)[match.lower_str.len - 1];
+    d.resize(needle.len, self.lower_str.len);
+    m.resize(needle.len, self.lower_str.len);
+    self.updateMatrixes(needle, d, m);
+    self.score = m.row(needle.len - 1)[self.lower_str.len - 1];
 }
 
 fn updateMatrixes(match: *Match, needle: []const u8, d: *Matrix(Score), m: *Matrix(Score)) void {
@@ -467,19 +479,19 @@ fn Matrix(comptime T: type) type {
 }
 
 /// ascending based on idx
-pub fn orderByIdx(_: void, a: Match, b: Match) bool {
+pub fn orderByIdx(_: void, a: *Match, b: *Match) bool {
     return a.idx < b.idx;
 }
 
 /// descending based on score
-pub fn orderByScore(_: void, a: Match, b: Match) bool {
+pub fn orderByScore(_: void, a: *Match, b: *Match) bool {
     return a.score > b.score;
 }
 
-pub fn sortMatches(matches: []Match, orderBy: fn (void, Match, Match) bool) void {
+pub fn sortMatches(matches: []*Match, orderBy: fn (void, *Match, *Match) bool) void {
     const tr = tracy.trace(@src());
     defer tr.end();
-    std.mem.sortUnstable(Match, matches, {}, orderBy);
+    std.mem.sortUnstable(*Match, matches, {}, orderBy);
 }
 
 test hasMatch {
@@ -488,13 +500,28 @@ test hasMatch {
     try std.testing.expect(!hasMatch("xabc", "abcc"));
 }
 
-test FilterScorer {
-    var scorer = try FilterScorer.init(std.testing.allocator, 3);
-    defer scorer.deinit();
+test "filter and interactive scoring use the same implementation" {
+    const candidates = [_][]const u8{ "ABC", "acb", "a/b/c", "xabcy" };
+    var filter_scorer = try FilterScorer.init(std.testing.allocator, 3);
+    defer filter_scorer.deinit();
+    var interactive_scorer = try Scorer.init(std.testing.allocator, 3, 5);
+    defer interactive_scorer.deinit();
 
-    try std.testing.expectEqual(score_max, scorer.score("abc", "ABC"));
-    try std.testing.expectEqual(score_min, scorer.score("abc", "acb"));
-    try std.testing.expect(scorer.score("abc", "a/b/c") > 0);
+    for (candidates) |candidate| {
+        var lower: [5]u8 = undefined;
+        var positions: [5]bool = undefined;
+        var bonus: [5]Score = undefined;
+        var match: Match = .{
+            .original_str = candidate,
+            .idx = 0,
+            .lower_str = lower[0..candidate.len],
+            .positions = positions[0..candidate.len],
+            .bonus = bonus[0..candidate.len],
+        };
+
+        const interactive_score = interactive_scorer.score(&match, "abc");
+        try std.testing.expectEqual(filter_scorer.score("abc", candidate), interactive_score);
+    }
 }
 
 test "score" {
@@ -524,6 +551,31 @@ test "partial highlighting" {
     try std.testing.expectEqualSlices(bool, &.{ false, true, true, false }, match.positions);
 }
 
+test "interactive scoring defers highlighting" {
+    const candidate = "a/b/c";
+    var lower: [candidate.len]u8 = undefined;
+    var positions = [_]bool{true} ** candidate.len;
+    var bonus: [candidate.len]Score = undefined;
+    var match: Match = .{
+        .original_str = candidate,
+        .idx = 0,
+        .lower_str = &lower,
+        .positions = &positions,
+        .bonus = &bonus,
+    };
+
+    var scorer = try Scorer.init(std.testing.allocator, 3, candidate.len);
+    defer scorer.deinit();
+    _ = scorer.score(&match, "abc");
+    try std.testing.expect(match.score > 0);
+    try std.testing.expectEqualSlices(bool, &.{ true, true, true, true, true }, match.positions);
+
+    var highlighter = try Highlighter.init(std.testing.allocator, candidate.len);
+    defer highlighter.deinit();
+    highlighter.highlight(&match, "abc");
+    try std.testing.expectEqualSlices(bool, &.{ true, false, true, false, true }, match.positions);
+}
+
 test "exact match is included in results" {
     const candidate = "foo";
     var lower_str: [candidate.len]u8 = undefined;
@@ -536,6 +588,7 @@ test "exact match is included in results" {
         .positions = &positions,
         .bonus = &bonus,
     }};
+    var match_ptrs = [_]*Match{&matches[0]};
 
     var work_queue_buf: [1]Work = undefined;
     var work_queue: Io.Queue(Work) = .init(&work_queue_buf);
@@ -548,7 +601,7 @@ test "exact match is included in results" {
         candidate.len,
     });
 
-    const results = try updateMatches(std.testing.io, candidate, &matches, &work_queue);
+    const results = try updateMatches(std.testing.io, candidate, &match_ptrs, &work_queue);
 
     try std.testing.expectEqual(@as(usize, 1), results.len);
     try std.testing.expectEqualStrings(candidate, results[0].original_str);
