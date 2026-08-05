@@ -172,8 +172,8 @@ pub fn draw(app: *App) !void {
     try tty.print("{s}{s}", .{ prompt, app.search_str });
     if (app.search_duration_ms) |duration_ms| {
         var duration_buf: [32]u8 = undefined;
-        const duration = try std.fmt.bufPrint(&duration_buf, "{d}ms", .{duration_ms});
-        if (prompt.len + app.search_str.len + duration.len + 2 <= tty.max_width) {
+        const duration = try std.fmt.bufPrint(&duration_buf, "{f}", .{std.Io.Duration.fromMilliseconds(duration_ms)});
+        if (prompt.len + app.search_str.len + duration.len <= tty.max_width) {
             try tty.moveTo(tty.max_height, tty.max_width - duration.len + 1);
             try tty.setColor(.dim);
             try tty.print("{s}", .{duration});
