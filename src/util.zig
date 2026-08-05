@@ -84,6 +84,7 @@ pub fn getInput(gpa: Allocator, in: *Io.Reader) !Input {
 
     const lower_str_buf = try fba.alloc(u8, byte_count);
     const positions_buf = try fba.alloc(bool, byte_count);
+    @memset(positions_buf, false);
     const bonus_buf = try fba.alloc(Match.Score, byte_count);
 
     var matches: std.ArrayList(Match) = .empty;

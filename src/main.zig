@@ -83,7 +83,7 @@ fn mainArgs(
             var stdout_buf: [8192]u8 = undefined;
             var stdout_writer = Io.File.stdout().writer(io, &stdout_buf);
             const stdout = &stdout_writer.interface;
-            if (try run(io, gpa, input, opts)) |result| {
+            if (try run(io, gpa, arena, input, opts)) |result| {
                 try stdout.print("{s}\n", .{result});
                 try stdout.flush();
             }
@@ -107,6 +107,7 @@ fn mainArgs(
 fn run(
     io: Io,
     gpa: Allocator,
+    arena: Allocator,
     input: Input,
     opts: cli.RunOptions,
 ) !?[]const u8 {
@@ -122,7 +123,7 @@ fn run(
 
     var result: ?[]const u8 = null;
 
-    try app.run(io, gpa, &result);
+    try app.run(io, gpa, arena, &result);
 
     return result;
 }

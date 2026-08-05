@@ -17,8 +17,9 @@ const Input = util.Input;
 const App = @This();
 tty: *Tty,
 matches: []Match,
+all_matches: []*Match,
 /// window into matches
-window: []const Match,
+window: []*Match,
 selected: usize = 0,
 search_str: []u8,
 search_buf: [MAX_SEARCH_LEN]u8,
@@ -32,32 +33,39 @@ pub fn init(tty: *Tty, input: Input, opts: cli.RunOptions) App {
     app.selected = 0;
     app.matches = input.matches;
     app.search_buf = undefined;
-    app.window = input.matches[0..];
+    app.all_matches = &.{};
+    app.window = &.{};
     app.opts = opts;
     app.max_input_len = input.max_input_len;
     app.search_duration_ms = null;
     return app;
 }
 
-pub fn run(app: *App, io: Io, gpa: Allocator, result: *?[]const u8) !void {
+pub fn run(app: *App, io: Io, gpa: Allocator, arena: Allocator, result: *?[]const u8) !void {
     const tr = tracy.trace(@src());
     defer tr.end();
 
     const tty = app.tty;
     app.search_str = app.search_buf[0..0];
 
-    try app.draw();
+    app.all_matches = try arena.alloc(*Match, app.matches.len);
 
-    const work_queue_buf = try gpa.alloc(Match.Work, 2048);
-    defer gpa.free(work_queue_buf);
+    for (app.matches, app.all_matches) |*match, *match_ptr| match_ptr.* = match;
+    app.window = app.all_matches;
+
+    var highlighter = try Match.Highlighter.init(arena, app.max_input_len);
+
+    try app.draw(&highlighter);
+
+    const work_queue_buf = try arena.alloc(Match.Work, 2048);
 
     var work_queue: Io.Queue(Match.Work) = .init(work_queue_buf);
 
     var group: Io.Group = .init;
     defer group.cancel(io);
 
-    const work_size = 8;
-    for (0..work_size) |_| {
+    const worker_count = 2 * (std.Thread.getCpuCount() catch 1);
+    for (0..worker_count) |_| {
         try group.concurrent(io, Match.worker, .{ io, gpa, &work_queue, app.max_input_len });
     }
 
@@ -119,9 +127,9 @@ pub fn run(app: *App, io: Io, gpa: Allocator, result: *?[]const u8) !void {
 
         if (search_dirty and (n_read == 0 or submit)) {
             const candidates = if (search_only_grew and app.search_str.len > 0)
-                app.matches[0..app.window.len]
+                app.window
             else
-                app.matches;
+                app.all_matches;
             const search_started = Io.Clock.awake.now(io);
             app.window = try updateMatches(io, app.search_str, candidates, &work_queue);
             app.search_duration_ms = search_started.untilNow(io, .awake).toMilliseconds();
@@ -139,7 +147,7 @@ pub fn run(app: *App, io: Io, gpa: Allocator, result: *?[]const u8) !void {
         }
 
         if (search_dirty or (n_read == 0 and !search_refreshed)) continue;
-        try app.draw();
+        try app.draw(&highlighter);
     }
 }
 
@@ -154,7 +162,7 @@ fn drawPrompt(app: *App) !void {
     try tty.flush();
 }
 
-pub fn draw(app: *App) !void {
+pub fn draw(app: *App, highlighter: *Match.Highlighter) !void {
     const tr = tracy.trace(@src());
     defer tr.end();
 
@@ -193,6 +201,9 @@ pub fn draw(app: *App) !void {
 
     assert(end >= start);
 
+    var needle_buf: [MAX_SEARCH_LEN]u8 = undefined;
+    const needle = util.lowerString(&needle_buf, app.search_str);
+
     var row = tty.max_height - 1;
     for (start..end) |i| {
         const selected = app.selected == i;
@@ -201,6 +212,7 @@ pub fn draw(app: *App) !void {
         try tty.clearLine();
 
         const match = app.window[i];
+        highlighter.highlight(match, needle);
 
         const str = match.original_str;
         const max_width = @min(tty.max_width - 10, str.len);
