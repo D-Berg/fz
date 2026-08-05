@@ -1,13 +1,14 @@
 const std = @import("std");
-const builtin = @import("builtin");
 const assert = std.debug.assert;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
-const Tty = @import("Tty.zig");
+const builtin = @import("builtin");
+
 const App = @import("App.zig");
-const Match = @import("Match.zig");
 const cli = @import("cli.zig");
+const Match = @import("Match.zig");
 const tracy = @import("tracy.zig");
+const Tty = @import("Tty.zig");
 const util = @import("util.zig");
 const Input = util.Input;
 const getInput = util.getInput;
