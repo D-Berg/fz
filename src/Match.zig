@@ -318,37 +318,61 @@ fn updateRow(
     const haystack = match.lower_str;
 
     var prev_score: Score = score_min;
-    var prev_d: Score = score_min;
-    var prev_m: Score = score_min;
     const gap_score: Score = if (i == needle.len - 1)
         SCORE_GAP_TRAILING
     else
         SCORE_GAP_INNER;
 
-    for (0..haystack.len) |j| {
-        if (needle[i] == haystack[j]) {
-            var score = score_min;
-            if (i == 0) {
-                score = (@as(Score, @floatFromInt(j)) * SCORE_GAP_LEADING) + match.bonus[j];
-            } else if (j > 0) {
-                score = @max(
-                    prev_m + match.bonus[j],
-                    prev_d + SCORE_MATCH_CONSECUTIVE,
-                );
-            }
+    var j: usize = 0;
+    if (i > 0) {
+        curr_d[0] = score_min;
+        curr_m[0] = score_min;
+        j = 1;
+    }
 
-            prev_d = last_d[j];
-            prev_m = last_m[j];
-            curr_d[j] = score;
-            prev_score = @max(score, prev_score + gap_score);
-            curr_m[j] = prev_score;
-        } else {
-            prev_d = last_d[j];
-            prev_m = last_m[j];
-            curr_d[j] = score_min;
-            prev_score += gap_score;
-            curr_m[j] = prev_score;
+    if (build_options.use_simd) if (comptime std.simd.suggestVectorLength(Score)) |vec_len| {
+        const ByteVec = @Vector(vec_len, u8);
+        const ScoreVec = @Vector(vec_len, Score);
+        const needle_vec: ByteVec = @splat(needle[i]);
+        const consecutive_vec: ScoreVec = @splat(SCORE_MATCH_CONSECUTIVE);
+        const min_vec: ScoreVec = @splat(score_min);
+
+        while (j + vec_len <= haystack.len) : (j += vec_len) {
+            const chars: ByteVec = haystack[j..][0..vec_len].*;
+            const scores: ScoreVec = if (i == 0) leading: {
+                var indices: @Vector(vec_len, u16) = undefined;
+                inline for (0..vec_len) |lane| indices[lane] = @intCast(j + lane);
+                break :leading @as(ScoreVec, @floatFromInt(indices)) *
+                    @as(ScoreVec, @splat(SCORE_GAP_LEADING)) +
+                    @as(ScoreVec, match.bonus[j..][0..vec_len].*);
+            } else @max(
+                @as(ScoreVec, last_m[j - 1 ..][0..vec_len].*) +
+                    @as(ScoreVec, match.bonus[j..][0..vec_len].*),
+                @as(ScoreVec, last_d[j - 1 ..][0..vec_len].*) + consecutive_vec,
+            );
+
+            curr_d[j..][0..vec_len].* = @select(Score, chars == needle_vec, scores, min_vec);
+            for (curr_d[j..][0..vec_len], curr_m[j..][0..vec_len]) |score, *m_score| {
+                prev_score = @max(score, prev_score + gap_score);
+                m_score.* = prev_score;
+            }
         }
+    };
+
+    for (j..haystack.len) |idx| {
+        const score = if (needle[i] == haystack[idx]) score: {
+            if (i == 0) {
+                break :score (@as(Score, @floatFromInt(idx)) * SCORE_GAP_LEADING) + match.bonus[idx];
+            }
+            break :score @max(
+                last_m[idx - 1] + match.bonus[idx],
+                last_d[idx - 1] + SCORE_MATCH_CONSECUTIVE,
+            );
+        } else score_min;
+
+        curr_d[idx] = score;
+        prev_score = @max(score, prev_score + gap_score);
+        curr_m[idx] = prev_score;
     }
 }
 
